@@ -7,10 +7,11 @@ Fonte: [Spotify Tracks Dataset, de Maharshi Pandya](https://www.kaggle.com/datas
 
 ## Estado atual
 
-Repositório Git inicializado na branch `main`. O download e a inspeção do CSV
-estão implementados no pacote `scripts.spotify_importer`, com testes automatizados.
-O dataset do Kaggle foi inspecionado na versão 1. A preparação para carga,
-a escrita no Neo4j e as quatro queries de análise ainda não estão implementadas.
+Repositório Git inicializado na branch `main`. Download, inspeção, preparação,
+carga pelo driver oficial do Neo4j e execução das quatro consultas estão
+implementados no pacote `scripts.spotify_importer`, com testes automatizados.
+Os arquivos Cypher de restrições, carga e análise estão em `queries/`.
+O dataset do Kaggle utilizado é a versão 1.
 O ambiente local está definido em `compose.yaml`, `.env.example` e
 `requirements.txt`, com Neo4j Browser integrado e dependências Python para o importador.
 
@@ -70,7 +71,7 @@ Usar Python para coordenar quatro etapas:
    linhas, IDs de faixa distintos, campos ausentes, duplicidades e valores
    conflitantes para o mesmo ID. Registrar versão da origem quando disponível
    e SHA-256 do CSV para identificar exatamente o arquivo utilizado.
-3. **Preparar (próximo incremento):** consolidar as linhas válidas por `track_id`,
+3. **Preparar:** consolidar as linhas válidas por `track_id`,
    converter números e booleanos, separar os artistas por `;` e preservar as
    associações distintas de artistas e gêneros. Manter grafia e acentos dos nomes,
    removendo apenas espaços externos.
@@ -81,6 +82,95 @@ Usar Python para coordenar quatro etapas:
 A inspeção não precisa de conexão com o Neo4j e não escreve no banco.
 O módulo `csv` valida a estrutura dos registros, e o pandas é usado para
 validar valores e calcular o perfil dos dados.
+
+### Criação das entidades e carga no Neo4j
+
+No Neo4j, as entidades deste projeto são nós classificados pelos rótulos
+`Artist`, `Track` e `Genre`. As restrições garantem a unicidade dos identificadores
+e criam índices; os nós e os relacionamentos são criados ao importar os dados.
+
+| Arquivo Cypher | Responsabilidade |
+| --- | --- |
+| `queries/schema/01_track.cypher` | Unicidade de `Track.track_id` |
+| `queries/schema/02_artist.cypher` | Unicidade de `Artist.name` |
+| `queries/schema/03_genre.cypher` | Unicidade de `Genre.name` |
+| `queries/import/upsert_tracks.cypher` | Criar ou atualizar faixas e associar artistas e gêneros |
+| `queries/verify_counts.cypher` | Contar os nós e relacionamentos do modelo |
+
+Cada arquivo contém uma instrução. O driver Python carrega o texto dos arquivos
+e envia os dados como parâmetros, sem interpolar nomes de artistas ou músicas
+na query. A carga usa `UNWIND` e `MERGE` para os nós e relacionamentos.
+
+Com o banco iniciado pelo Compose e a `.venv` ativada, é possível criar somente
+as restrições, preparar o CSV sem acessar o banco e executar a carga:
+
+```bash
+python -m scripts.spotify_importer schema
+python -m scripts.spotify_importer load --csv data/raw/dataset.csv --dry-run --report reports/preparation.json
+python -m scripts.spotify_importer load --csv data/raw/dataset.csv --batch-size 1000
+python -m scripts.spotify_importer query counts
+```
+
+O comando `load` também cria as restrições automaticamente. Para baixar e
+importar em uma execução, usar `python -m scripts.spotify_importer load --version 1`.
+
+A conexão lê `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` e `NEO4J_DATABASE`
+do `.env` na raiz do projeto, preservando variáveis já definidas no ambiente.
+Os comandos `schema`, `load` e `query` aceitam `--env-file` para outra configuração.
+`load --dry-run` não precisa de credenciais nem de banco disponível.
+
+Toda a preparação ocorre antes da conexão: registros inválidos são rejeitados,
+as demais linhas são consolidadas e conflitos sem regra impedem a escrita.
+Ao usar `--csv`, o comando de carga verifica o SHA-256 contra o `source.json`
+da mesma pasta, quando esse manifesto existe. A faixa recebe `source_dataset`,
+`source_sha256` e, quando conhecida, `source_version`.
+
+O relatório padrão `reports/import.json` informa registros lidos, rejeitados e
+consolidados, faixas processadas, lotes confirmados e nós e relacionamentos
+criados. Ele é atualizado após cada lote e indica `completed` ou `failed` ao
+final. Cada lote é uma transação; uma falha pode deixar lotes anteriores
+confirmados. Reexecutar a mesma carga completa os dados sem duplicar entidades
+ou relacionamentos. O driver repete transações em falhas transitórias e os
+contadores são atualizados apenas após a confirmação do lote.
+
+A versão 1 foi carregada em 90 lotes, criando 119.712 nós e 236.973
+relacionamentos. A segunda execução criou zero nós e zero relacionamentos,
+mantendo as contagens previstas pela inspeção. Os relatórios locais dessa
+verificação estão em `reports/import.json`, `reports/reimport.json` e
+`reports/verification.json`, todos ignorados pelo Git.
+
+A carga atual cria ou atualiza dados: ela não remove entidades ou associações
+que deixarem de aparecer em outro arquivo. Não é uma sincronização de exclusões.
+As contagens de `query counts` são globais para os rótulos e tipos do projeto.
+
+### Executar as quatro consultas pelo driver
+
+| Comando | Arquivo Cypher |
+| --- | --- |
+| `query collaborators` | `queries/analysis/01_collaborators.cypher` |
+| `query genres` | `queries/analysis/02_genre_bridges.cypher` |
+| `query discovery --artist Anitta` | `queries/analysis/03_discovery.cypher` |
+| `query playlist --genre pop` | `queries/analysis/04_energy_playlist.cypher` |
+
+```bash
+python -m scripts.spotify_importer query collaborators --limit 10
+python -m scripts.spotify_importer query genres --limit 10
+python -m scripts.spotify_importer query discovery --artist Coldplay --limit 20
+python -m scripts.spotify_importer query playlist --genre pop --limit 20
+```
+
+O retorno é JSON. `--limit` deve ser positivo, e nomes de artistas e gêneros
+são comparados exatamente, preservando caixa e acentos. A descoberta exclui o
+artista de origem e seus parceiros diretos; a playlist usa limites estritos e
+ordena por dançabilidade, com `track_id` como desempate.
+
+Os arquivos também podem ser executados no Neo4j Browser, após definir os
+parâmetros `$limit`, `$artist` ou `$genre` usados em cada consulta.
+
+As quatro consultas foram conferidas contra os dados preparados em Python.
+Na versão 1, há 3.114 artistas com ao menos três gêneros, 258 candidatos de
+descoberta para Anitta, 54 para Coldplay e 21 faixas na playlist de energia do
+gênero `pop`. Esses números correspondem ao resultado completo, antes de `--limit`.
 
 ### Download e inspeção
 
@@ -137,6 +227,14 @@ ruff check scripts tests
 ruff format --check scripts tests
 ```
 
+O teste de integração com o banco é opcional. Ele cria as restrições e usa dados
+sintéticos em uma transação desfeita ao final, cobrindo reexecução da carga,
+contagem de feats, três gêneros, descoberta e limites da playlist:
+
+```bash
+NEO4J_INTEGRATION=1 python -m pytest tests/test_neo4j_integration.py -q
+```
+
 ## Ambiente Python
 
 Usar Python 3.13 em um ambiente virtual `.venv`. As dependências diretas estão
@@ -153,8 +251,7 @@ fixadas em `requirements.txt`, incluindo as ferramentas de desenvolvimento.
 
 Leitura de CSV, argumentos da linha de comando, logs e relatórios podem usar
 `csv`, `argparse`, `logging`, `json`, `hashlib` e `pathlib` da biblioteca padrão.
-O pandas também está disponível; a estratégia de leitura será definida ao
-implementar a inspeção do dataset.
+O pandas é usado na validação, inspeção e consolidação das faixas antes da carga.
 
 Para preparar o ambiente em um novo clone:
 
@@ -192,8 +289,8 @@ uma interface semelhante ao pgAdmin neste projeto.
 
 A imagem, as portas e a persistência seguem a
 [documentação oficial de Docker](https://neo4j.com/docs/operations-manual/current/docker/introduction/).
-As portas serão publicadas somente na máquina local. As quatro consultas serão
-implementadas em Cypher padrão, sem dependência inicial de APOC ou Graph Data Science.
+As portas são publicadas somente na máquina local. As quatro consultas usam
+Cypher padrão, sem dependência de APOC ou Graph Data Science.
 
 O importador rodará inicialmente no ambiente virtual da máquina, conectado a
 `bolt://localhost:7687`, com banco `neo4j`. Uma eventual execução do importador
@@ -289,15 +386,15 @@ clássica. Por isso, “colaboração” neste projeto significa créditos compa
 na mesma faixa; não garante um feat comercial nem uma gravação contemporânea
 entre as pessoas creditadas.
 
-## Modelo inicial proposto
+## Modelo do grafo
 
-| Entidade | Identificação proposta | Informações |
+| Entidade | Identificação | Informações |
 | --- | --- | --- |
 | Track | `track_id` | Nome, nome do álbum, popularidade, duração, conteúdo explícito e atributos de áudio |
 | Artist | Nome com espaços externos removidos | Nome preservado da origem |
 | Genre | Nome com espaços externos removidos | Classificação informada no dataset |
 
-Relacionamentos propostos: Artist **PERFORMS** Track; Track **HAS_GENRE** Genre.
+Relacionamentos: Artist **PERFORMS** Track; Track **HAS_GENRE** Genre.
 
 Esse modelo atende às quatro consultas: as colaborações são obtidas pelas
 faixas compartilhadas, e os gêneros de um artista são obtidos pelas suas faixas.
@@ -310,7 +407,7 @@ como chave de artista é uma aproximação que pode juntar homônimos. Inicialme
 `album_name` ficará como propriedade da faixa; criar uma entidade Album exige
 definir uma identificação que trate álbuns de mesmo nome e coletâneas.
 
-### Regras definidas para a futura carga
+### Regras da carga
 
 - Ignorar o índice exportado (`Unnamed: 0`); a identidade de Track será `track_id`.
 - Rejeitar os registros inválidos com seus motivos e consolidar os válidos antes
@@ -330,9 +427,9 @@ definir uma identificação que trate álbuns de mesmo nome e coletâneas.
 - Usar restrições de unicidade para Track.track_id, Artist.name e Genre.name,
   com transações em lotes de 1.000 registros e operações que permitam reexecução.
 
-Essas regras orientam o próximo incremento; a carga ainda não foi executada.
+Essas regras são aplicadas pela preparação em Python antes da carga.
 
-## Critérios para a primeira carga
+## Critérios de validação da carga
 
 - Credenciais por configuração local, fora do versionamento e dos logs.
 - Tamanho de lote configurável, com valor inicial proposto de 1.000 registros.
@@ -353,16 +450,16 @@ Essas regras orientam o próximo incremento; a carga ainda não foi executada.
 - `.env.example`: exemplo versionado da configuração local.
 - `requirements.txt`: dependências diretas com versões fixas.
 - `.venv/`: ambiente virtual local, ignorado pelo Git.
-- `scripts/spotify_importer/`: comandos de download, validação e inspeção; preparação
-  e envio ao banco serão adicionados ao pacote posteriormente.
+- `scripts/spotify_importer/`: download, validação compartilhada, inspeção,
+  preparação, conexão com o banco e comandos da linha de comando.
 - `queries/`: restrições, importação e consultas de análise em Cypher.
 - `tests/`: exemplos sintéticos de duplicidades, créditos, gêneros, tipos inválidos,
   estrutura do CSV, integridade da origem e proteção do arquivo original.
 - `data/`: arquivos locais do dataset, ignorados pelo Git.
 - `reports/`: relatórios gerados, ignorados pelo Git.
 
-As queries serão criadas no incremento de carga e análise. O ambiente inicial
-é local; as consultas serão validadas contra a versão do Neo4j fixada no Compose.
+O ambiente inicial é local; as consultas são testadas contra a versão do
+Neo4j fixada no Compose.
 
 ## Referências técnicas
 
