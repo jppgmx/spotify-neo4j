@@ -7,8 +7,10 @@ Fonte: [Spotify Tracks Dataset, de Maharshi Pandya](https://www.kaggle.com/datas
 
 ## Estado atual
 
-Repositório Git inicializado na branch `main`. O importador ainda está em fase
-de planejamento: não há download, carga no banco ou queries implementadas.
+Repositório Git inicializado na branch `main`. O download e a inspeção do CSV
+estão implementados no pacote `scripts.spotify_importer`, com testes automatizados.
+O dataset do Kaggle foi inspecionado na versão 1. A preparação para carga,
+a escrita no Neo4j e as quatro queries de análise ainda não estão implementadas.
 O ambiente local está definido em `compose.yaml`, `.env.example` e
 `requirements.txt`, com Neo4j Browser integrado e dependências Python para o importador.
 
@@ -57,7 +59,7 @@ estritos: valores iguais a 80 ou 0.8 não atendem aos filtros.
 Retornar cada faixa uma única vez, com seu nome, artistas, popularidade, energia
 e dançabilidade. Usar `track_id` como desempate para uma ordenação estável.
 
-## Proposta para o importador
+## Fluxo do importador
 
 Usar Python para coordenar quatro etapas:
 
@@ -68,16 +70,72 @@ Usar Python para coordenar quatro etapas:
    linhas, IDs de faixa distintos, campos ausentes, duplicidades e valores
    conflitantes para o mesmo ID. Registrar versão da origem quando disponível
    e SHA-256 do CSV para identificar exatamente o arquivo utilizado.
-3. **Preparar:** ler o CSV com o módulo `csv` do Python, converter números e
-   booleanos, separar os artistas por `;` e validar campos obrigatórios.
-   Preservar grafia e acentos dos nomes; remover apenas espaços externos.
+3. **Preparar (próximo incremento):** consolidar as linhas válidas por `track_id`,
+   converter números e booleanos, separar os artistas por `;` e preservar as
+   associações distintas de artistas e gêneros. Manter grafia e acentos dos nomes,
+   removendo apenas espaços externos.
 4. **Importar:** usar o driver oficial `neo4j` para enviar lotes com parâmetros.
    Manter as queries em arquivos `.cypher`, criar restrições de unicidade e
    permitir reexecução sem duplicar entidades ou relacionamentos.
 
-A separação permite inspecionar os dados sem precisar de uma conexão com o
-Neo4j. O primeiro incremento deverá implementar download e inspeção; as regras
-de carga serão fechadas a partir do relatório do CSV real.
+A inspeção não precisa de conexão com o Neo4j e não escreve no banco.
+O módulo `csv` valida a estrutura dos registros, e o pandas é usado para
+validar valores e calcular o perfil dos dados.
+
+### Download e inspeção
+
+Executar os comandos na raiz do repositório, com a `.venv` ativada.
+Para reproduzir a inspeção realizada:
+
+```bash
+python -m scripts.spotify_importer inspect --version 1
+```
+
+Esse comando obtém o CSV pelo KaggleHub, copia para `data/raw/dataset.csv`,
+registra a origem, a versão e o SHA-256 em `data/raw/source.json` e gera
+`reports/inspection.json`. O cache fica em `.cache/kagglehub`, salvo se
+`KAGGLEHUB_CACHE` já estiver configurado no ambiente.
+
+Para apenas baixar, inspecionar um arquivo local sem acesso ao Kaggle ou
+obter a versão mais recente, respectivamente:
+
+```bash
+python -m scripts.spotify_importer download --version 1
+python -m scripts.spotify_importer inspect --csv data/raw/dataset.csv --report reports/local.json
+python -m scripts.spotify_importer inspect
+```
+
+O relatório de um CSV local registra seu hash; o comando com download também
+registra a versão resolvida pelo KaggleHub. Os caminhos de saída podem ser
+alterados com `--data-dir` e `--report`. Arquivos baixados e relatórios ficam
+fora do Git. Recursos que exigirem autenticação utilizarão a configuração
+oficial do KaggleHub no ambiente local.
+
+### Validações disponíveis
+
+- Cabeçalho obrigatório, nomes de colunas únicos e quantidade correta de campos
+  em cada registro; erros estruturais encerram o comando.
+- Campos obrigatórios não vazios: `track_id`, `track_name`, `artists` e `track_genre`.
+- `track_id` com 22 caracteres alfanuméricos; artistas separados por `;`, sem
+  componentes vazios. Nomes literais como `NA` e `NULL` são preservados.
+- Inteiros, números finitos, limites dos atributos normalizados e popularidade
+  entre 0 e 100; `explicit` aceita apenas `true` ou `false`, sem distinção de caixa.
+- Relatório de registros rejeitados, duplicidades e propriedades conflitantes.
+  O número do registro começa em 1 após o cabeçalho; não é a linha física do
+  arquivo, pois campos entre aspas podem conter quebras de linha.
+- Prévia com identidades e relacionamentos distintos apenas dos registros válidos.
+
+Registros com valores inválidos são reportados e excluídos da prévia. A inspeção
+continua para mostrar o perfil completo; seu sucesso não significa ausência de
+rejeições ou conflitos. Não há correção automática do CSV original.
+
+Para verificar o código e seus testes:
+
+```bash
+python -m pytest -q
+ruff check scripts tests
+ruff format --check scripts tests
+```
 
 ## Ambiente Python
 
@@ -181,17 +239,55 @@ docker compose down
 Antes da primeira importação, verificar a persistência após recriar o contêiner
 mantendo os volumes.
 
-## O que já observamos e o que falta confirmar
+## Resultado da inspeção do CSV real
 
-A [publicação do autor no Hugging Face](https://huggingface.co/datasets/maharshipandya/spotify-tracks-dataset)
-exibe 114 mil linhas e colunas como `track_id`, `track_name`, `artists`,
-`album_name`, `track_genre`, `popularity`, `duration_ms`, `explicit`, `energy`,
-`danceability` e `tempo`. A amostra contém múltiplos artistas separados por `;`.
-Essa publicação serve como referência preliminar; a importação usará o Kaggle.
+Origem: Kaggle, **versão 1**, arquivo `dataset.csv`, com 20.118.244 bytes.
+SHA-256: `b202fa49909b2d5cef71a04b1d21243cfeb36414535f2ca9272aa646721177bd`.
 
-O número de linhas não será tratado como número de músicas únicas. Precisamos
-verificar repetições de `track_id`, possíveis associações a vários gêneros e
-divergências entre registros antes de decidir como consolidá-los.
+| Medida | Resultado |
+| --- | ---: |
+| Registros | 114.000 |
+| Colunas na origem | 21, incluindo um índice exportado sem nome |
+| IDs de faixa distintos | 89.741 |
+| IDs de faixa que aparecem em mais de um registro | 16.641 |
+| Registros adicionais além da primeira ocorrência de cada ID | 24.259 |
+| Duplicatas exatas além da primeira ocorrência, ignorando o índice | 450 |
+| Registros válidos | 113.999 |
+| Registros rejeitados | 1 |
+| Faixas válidas em mais de um gênero | 16.299 |
+| Faixas válidas com popularidades conflitantes | 720 |
+
+O registro 65.901 (contando os dados após o cabeçalho), de ID
+`1kR4gIb7nGxHPI3D2ifs59`, está sem artista, álbum e nome da música.
+Nenhuma coluna numérica apresentou valores inválidos pelas regras atuais.
+Valores zero foram preservados e contabilizados, incluindo 157 registros com
+`tempo` zero; eles não serão tratados automaticamente como ausentes.
+
+Entre os registros válidos, somente `popularity` apresenta conflito entre as
+propriedades de uma mesma faixa. As diferenças em `track_genre` representam
+múltiplas classificações, que devem ser preservadas como relacionamentos.
+
+Prévia do grafo após validar os registros e eliminar repetições de identidades
+e relacionamentos:
+
+| Elemento | Quantidade |
+| --- | ---: |
+| Track | 89.740 |
+| Artist | 29.858 |
+| Genre | 114 |
+| PERFORMS | 123.424 |
+| HAS_GENRE | 113.549 |
+| Faixas com dois ou mais artistas creditados | 22.586 |
+| Artistas associados a três ou mais gêneros | 3.114 |
+
+Anitta aparece em 47 faixas distintas, com 20 parceiros diretos; Coldplay,
+em 16 faixas, com 5 parceiros diretos. Ambos podem ser usados como parâmetros
+da consulta de descoberta.
+
+O CSV reúne créditos que também incluem compositores e intérpretes de música
+clássica. Por isso, “colaboração” neste projeto significa créditos compartilhados
+na mesma faixa; não garante um feat comercial nem uma gravação contemporânea
+entre as pessoas creditadas.
 
 ## Modelo inicial proposto
 
@@ -214,15 +310,33 @@ como chave de artista é uma aproximação que pode juntar homônimos. Inicialme
 `album_name` ficará como propriedade da faixa; criar uma entidade Album exige
 definir uma identificação que trate álbuns de mesmo nome e coletâneas.
 
-Ao consolidar faixas repetidas, preservar todas as associações distintas de
-artistas e gêneros. A política para propriedades conflitantes será definida
-após a inspeção, evitando sobrescrever valores sem critério.
+### Regras definidas para a futura carga
+
+- Ignorar o índice exportado (`Unnamed: 0`); a identidade de Track será `track_id`.
+- Rejeitar os registros inválidos com seus motivos e consolidar os válidos antes
+  de enviar lotes ao banco, evitando decisões dependentes da ordem do CSV.
+- Criar apenas uma associação por par artista/faixa e por par faixa/gênero.
+  Cada faixa poderá pertencer a vários gêneros.
+- Separar artistas por `;`, remover espaços externos e repetições no mesmo
+  crédito, preservando caixa e acentos. Artist e Genre usarão a propriedade `name`.
+- Em Track, preservar os nomes das colunas da origem para as propriedades,
+  com números e booleanos convertidos aos tipos adequados.
+- Adotar como `popularity` a maior popularidade observada para o mesmo ID nesta
+  versão do dataset. Manter também `popularity_min` e `popularity_max` para
+  explicitar o intervalo. Essa é uma regra de consolidação, não uma medida
+  atual do Spotify nem uma inferência temporal; afeta o filtro da playlist.
+- Caso surjam conflitos em outras propriedades de Track, interromper a etapa de
+  preparação antes da escrita no banco e exigir uma regra explícita para resolvê-los.
+- Usar restrições de unicidade para Track.track_id, Artist.name e Genre.name,
+  com transações em lotes de 1.000 registros e operações que permitam reexecução.
+
+Essas regras orientam o próximo incremento; a carga ainda não foi executada.
 
 ## Critérios para a primeira carga
 
 - Credenciais por configuração local, fora do versionamento e dos logs.
 - Tamanho de lote configurável, com valor inicial proposto de 1.000 registros.
-- Linhas inválidas reportadas com número da linha e motivo.
+- Registros inválidos reportados com seu número após o cabeçalho e motivo.
 - Contagens separadas para linhas lidas, rejeitadas e importadas.
 - Falhas de conexão ou transação devem encerrar a execução com erro explícito.
 - Reexecução do mesmo arquivo deve manter as contagens de nós e relacionamentos.
@@ -233,21 +347,22 @@ após a inspeção, evitando sobrescrever valores sem critério.
   gêneros deve ser incluído; a descoberta deve excluir a origem e parceiros
   diretos; a playlist deve respeitar os limites estritos e a ordem de dançabilidade.
 
-## Organização prevista
+## Organização
 
 - `compose.yaml`: banco Neo4j com Browser integrado e volumes persistentes.
 - `.env.example`: exemplo versionado da configuração local.
 - `requirements.txt`: dependências diretas com versões fixas.
 - `.venv/`: ambiente virtual local, ignorado pelo Git.
-- `src/spotify_importer/`: download, inspeção, preparação e envio ao banco.
+- `scripts/spotify_importer/`: comandos de download, validação e inspeção; preparação
+  e envio ao banco serão adicionados ao pacote posteriormente.
 - `queries/`: restrições, importação e consultas de análise em Cypher.
-- `tests/`: pequenos exemplos sintéticos para validar as regras de importação.
+- `tests/`: exemplos sintéticos de duplicidades, créditos, gêneros, tipos inválidos,
+  estrutura do CSV, integridade da origem e proteção do arquivo original.
 - `data/`: arquivos locais do dataset, ignorados pelo Git.
 - `reports/`: relatórios gerados, ignorados pelo Git.
 
-As pastas do importador e das queries serão criadas conforme a implementação.
-O ambiente inicial é local; as consultas serão validadas contra a versão do
-Neo4j fixada no Compose.
+As queries serão criadas no incremento de carga e análise. O ambiente inicial
+é local; as consultas serão validadas contra a versão do Neo4j fixada no Compose.
 
 ## Referências técnicas
 
