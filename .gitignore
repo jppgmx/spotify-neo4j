@@ -1,0 +1,27 @@
+# Configuração local e credenciais
+.env
+.env.*
+!.env.example
+kaggle.json
+access_token
+.aws/
+
+# Dados baixados, cache e relatórios gerados
+data/
+.cache/
+reports/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Sistema operacional
+.DS_Store
+Thumbs.db
