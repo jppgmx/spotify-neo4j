@@ -9,6 +9,8 @@ Fonte: [Spotify Tracks Dataset, de Maharshi Pandya](https://www.kaggle.com/datas
 
 Repositório Git inicializado na branch `main`. O importador ainda está em fase
 de planejamento: não há download, carga no banco ou queries implementadas.
+O ambiente local está definido em `compose.yaml`, `.env.example` e
+`requirements.txt`, com Neo4j Browser integrado e dependências Python para o importador.
 
 ## Consultas exigidas
 
@@ -77,6 +79,108 @@ A separação permite inspecionar os dados sem precisar de uma conexão com o
 Neo4j. O primeiro incremento deverá implementar download e inspeção; as regras
 de carga serão fechadas a partir do relatório do CSV real.
 
+## Ambiente Python
+
+Usar Python 3.13 em um ambiente virtual `.venv`. As dependências diretas estão
+fixadas em `requirements.txt`, incluindo as ferramentas de desenvolvimento.
+
+| Pacote | Uso | Finalidade |
+| --- | --- | --- |
+| [kagglehub](https://github.com/Kaggle/kagglehub) | Execução | Baixar o dataset do Kaggle e aproveitar seu cache local |
+| [neo4j](https://neo4j.com/docs/python-manual/current/install/) | Execução | Driver oficial para conectar ao banco e executar Cypher com parâmetros e transações |
+| [pandas](https://pandas.pydata.org/docs/) | Análise de dados | Disponível para inspeção, limpeza e análises tabulares do dataset |
+| [python-dotenv](https://bbc2.github.io/python-dotenv/) | Configuração local | Carregar o arquivo `.env` no importador, preservando variáveis já definidas no ambiente |
+| [pytest](https://docs.pytest.org/en/stable/) | Desenvolvimento | Validar preparação dos dados e os resultados das quatro consultas |
+| [ruff](https://docs.astral.sh/ruff/) | Desenvolvimento | Verificar e formatar o código Python |
+
+Leitura de CSV, argumentos da linha de comando, logs e relatórios podem usar
+`csv`, `argparse`, `logging`, `json`, `hashlib` e `pathlib` da biblioteca padrão.
+O pandas também está disponível; a estratégia de leitura será definida ao
+implementar a inspeção do dataset.
+
+Para preparar o ambiente em um novo clone:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip check
+```
+
+Para reutilizar o ambiente em outro terminal, executar `source .venv/bin/activate`.
+O diretório `.venv/` é local e não é versionado.
+
+## Docker Compose local
+
+Pré-requisitos: Docker Engine em execução e Docker Compose instalado.
+
+O ambiente tem **um serviço `neo4j`**, com Neo4j Community e
+**Neo4j Browser integrado**. O Browser é a interface visual para executar
+Cypher e examinar os resultados como tabelas ou grafos, atendendo ao papel de
+uma interface semelhante ao pgAdmin neste projeto.
+[Referência do Neo4j Browser](https://neo4j.com/docs/browser/).
+
+| Item | Configuração |
+| --- | --- |
+| Arquivo | `compose.yaml` na raiz do projeto |
+| Imagem | `neo4j:2026.10.2`, versão explícita da edição Community documentada pelo fornecedor |
+| Interface visual | `http://localhost:7474/browser/` |
+| Porta HTTP | `127.0.0.1:7474:7474` |
+| Porta Bolt | `127.0.0.1:7687:7687`, para a conexão do driver e do Browser |
+| Persistência | Volumes nomeados `neo4j_data` em `/data` e `neo4j_logs` em `/logs` |
+| Autenticação inicial | `NEO4J_AUTH` composto pelo usuário `neo4j` e a senha do `.env` |
+| Verificação de saúde | Consulta autenticada simples via `cypher-shell`, com tolerância ao tempo de inicialização |
+| Reinício | `unless-stopped` |
+
+A imagem, as portas e a persistência seguem a
+[documentação oficial de Docker](https://neo4j.com/docs/operations-manual/current/docker/introduction/).
+As portas serão publicadas somente na máquina local. As quatro consultas serão
+implementadas em Cypher padrão, sem dependência inicial de APOC ou Graph Data Science.
+
+O importador rodará inicialmente no ambiente virtual da máquina, conectado a
+`bolt://localhost:7687`, com banco `neo4j`. Uma eventual execução do importador
+dentro do Compose usará `bolt://neo4j:7687` e aguardará o banco ficar saudável.
+
+O `.env.example` versionado contém `NEO4J_URI`, `NEO4J_USERNAME`,
+`NEO4J_PASSWORD` e `NEO4J_DATABASE`. O usuário inicial e o banco são `neo4j`.
+O `.env` real é ignorado pelo Git. O Compose lê o `.env` para
+interpolação; o Python utilizará `python-dotenv` para carregar sua configuração.
+O `NEO4J_AUTH` define a senha apenas na primeira inicialização de um banco vazio;
+alterar essa variável não troca a senha de um banco já persistido.
+
+Em um novo clone, copiar `.env.example` para `.env` e definir uma senha local
+de pelo menos oito caracteres antes de iniciar o banco. Preservar o `.env`
+quando ele já existir.
+
+```bash
+if [ ! -f .env ]; then
+  cp .env.example .env
+fi
+# Edite NEO4J_PASSWORD no .env antes de continuar.
+docker compose config --quiet
+docker compose up -d --wait
+docker compose ps
+```
+
+Abrir `http://localhost:7474/browser/`, conectar a `bolt://localhost:7687` e
+entrar com o usuário `neo4j` e a senha do `.env`. O healthcheck executa uma
+consulta autenticada pelo Bolt; a primeira inicialização pode levar alguns minutos.
+
+Para acompanhar os logs, usando `Ctrl+C` para sair do acompanhamento:
+
+```bash
+docker compose logs -f neo4j
+```
+
+Para encerrar o ambiente mantendo os volumes:
+
+```bash
+docker compose down
+```
+
+Antes da primeira importação, verificar a persistência após recriar o contêiner
+mantendo os volumes.
+
 ## O que já observamos e o que falta confirmar
 
 A [publicação do autor no Hugging Face](https://huggingface.co/datasets/maharshipandya/spotify-tracks-dataset)
@@ -131,14 +235,19 @@ após a inspeção, evitando sobrescrever valores sem critério.
 
 ## Organização prevista
 
+- `compose.yaml`: banco Neo4j com Browser integrado e volumes persistentes.
+- `.env.example`: exemplo versionado da configuração local.
+- `requirements.txt`: dependências diretas com versões fixas.
+- `.venv/`: ambiente virtual local, ignorado pelo Git.
 - `src/spotify_importer/`: download, inspeção, preparação e envio ao banco.
 - `queries/`: restrições, importação e consultas de análise em Cypher.
 - `tests/`: pequenos exemplos sintéticos para validar as regras de importação.
 - `data/`: arquivos locais do dataset, ignorados pelo Git.
 - `reports/`: relatórios gerados, ignorados pelo Git.
 
-Essas pastas serão criadas conforme a implementação. Ainda falta definir a
-versão e o ambiente do Neo4j (local ou Aura) para validar compatibilidade.
+As pastas do importador e das queries serão criadas conforme a implementação.
+O ambiente inicial é local; as consultas serão validadas contra a versão do
+Neo4j fixada no Compose.
 
 ## Referências técnicas
 
